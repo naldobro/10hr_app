@@ -183,7 +183,22 @@ export interface VisionSettings {
   focus_pillars: FocusPillar[];
   /** All Creative Strategist tab state (stages, auto-planner week map, goals, notes). */
   strategist: StrategistState;
+  /** Coach check-in messages written by the scheduled Claude runs (newest last, capped). */
+  coach?: CoachMessage[];
+  /** The running Track timer, mirrored for the local coach nudger (null when stopped). */
+  live_timer?: { start: number; mode: string } | null;
+  /** Today's spoken nudge lines, written by the morning check-in. */
+  coach_nudges?: { date?: string; lines?: string[] };
   updated_at: string;
+}
+
+export interface CoachMessage {
+  id: string;
+  /** ISO timestamp the message was written. */
+  at: string;
+  /** Which check-in wrote it: morning / midday / evening / night (or any label). */
+  slot: string;
+  text: string;
 }
 
 export interface VisionDoc {

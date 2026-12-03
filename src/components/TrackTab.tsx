@@ -9,6 +9,7 @@ import MotivationalQuote from './MotivationalQuote';
 import DaySummary from './DaySummary';
 import TimelineGraph from './TimelineGraph';
 import TodayFocus from './TodayFocus';
+import CoachCard from './CoachCard';
 import ControlsPanel from './ControlsPanel';
 import MilestoneQuote from './MilestoneQuote';
 import TodayHabits from './TodayHabits';
@@ -646,6 +647,8 @@ export default function TrackTab({ currentMonth }: TrackTabProps) {
           </div>
         )}
       </div>
+
+      <CoachCard />
 
       <MotivationalQuote workedHours={workedHours} />
 

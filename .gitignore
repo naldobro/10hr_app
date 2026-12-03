@@ -21,3 +21,6 @@ dist-ssr
 *.sln
 *.sw?
 .env
+
+# Personal coach instructions (goals, clients, routine) — keep local, repo is public
+scripts/coach-prompt.md

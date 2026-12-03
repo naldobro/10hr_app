@@ -3,6 +3,13 @@ import { Play, Square, Plus } from 'lucide-react';
 import { WorkSession } from '../types';
 import { MODES, MODE_MAP, textOn } from '../lib/modes';
 import { applyModeGlow } from '../lib/modeGlow';
+import { db } from '../lib/database';
+
+// Mirror the running timer to Supabase so the local coach nudger knows you're
+// working (and stays quiet). Best-effort: silently ignored before the migration.
+const syncLiveTimer = (t: { start: number; mode: string } | null) => {
+  db.visionSettings.upsert({ live_timer: t }).catch(() => {});
+};
 
 const TIMER_STORAGE_KEY = 'active_timer';
 const MODE_STORAGE_KEY = 'selected_mode';
@@ -155,6 +162,7 @@ export default function ControlsPanel({ onAddSession, isLoading = false, session
     setElapsedSeconds(0);
     setValidationError('');
     localStorage.setItem(TIMER_STORAGE_KEY, JSON.stringify({ start: now, mode: selectedMode }));
+    syncLiveTimer({ start: now, mode: selectedMode });
   };
 
   const clearTimerState = () => {
@@ -162,6 +170,7 @@ export default function ControlsPanel({ onAddSession, isLoading = false, session
     setTimerStart(null);
     setElapsedSeconds(0);
     localStorage.removeItem(TIMER_STORAGE_KEY);
+    syncLiveTimer(null);
     document.title = '10hr';
   };
 
