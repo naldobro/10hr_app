@@ -7,6 +7,8 @@ const LS_KEY = 'coach_messages';
 
 const SLOT_META: Record<string, { label: string; Icon: typeof Sun }> = {
   morning: { label: 'Morning plan', Icon: Sunrise },
+  block1: { label: 'Block 1 check', Icon: Sun },
+  block2: { label: 'Block 2 check', Icon: Sunset },
   midday: { label: 'Midday check', Icon: Sun },
   evening: { label: 'Evening push', Icon: Sunset },
   night: { label: 'Night review', Icon: Moon },

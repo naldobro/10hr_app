@@ -5,8 +5,12 @@
 //                                           vision_settings.coach so the app's Coach card shows it
 //   node scripts/coach.mjs nudges        -> reads a JSON array of today's spoken nudge lines on stdin
 //   node scripts/coach.mjs speak         -> speaks stdin aloud + shows a notification
-//   node scripts/coach.mjs nudge         -> run by launchd every 15 min: speaks a nudge only if
+//   node scripts/coach.mjs nudge         -> run by launchd every 7.5 min. Regular reminder every 15 min,
+//                                           plus a goal reminder every 30 min in the gaps. Only while
 //                                           you're not working (timer off) and under 10h
+//   node scripts/coach.mjs tasks [day]   -> shows a day's to-do list (day: today | tomorrow | YYYY-MM-DD)
+//   node scripts/coach.mjs add <day>     -> reads a JSON array of tasks on stdin, appends them to that day
+//   node scripts/coach.mjs check|uncheck|remove <day> <exact task text>
 //   node scripts/coach.mjs pause <mins>  -> silence the nudger for a while (prayer, family, meal)
 // Reads VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY from the project's .env.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -57,6 +61,129 @@ function parsePlanner(html) {
     days.push({ date: m[1], day: stripHtml(m[2]), tasks, ...(notes ? { notes: notes.slice(0, 600) } : {}) });
   }
   return days;
+}
+
+// ---- planner read/write -------------------------------------------------------
+// Mirrors src/lib/plannerWeeks.ts: one vision_docs page per Monday-Sunday week, with an
+// <h3 data-day> heading per day, mapped by strategist.weeks[mondayISO].
+const parseDay = (iso) => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); };
+const mondayOf = (d) => addDays(d, -((d.getDay() + 6) % 7));
+const shortDay = (d) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+const escHtml = (t) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const normTask = (t) => t.replace(/\s+/g, ' ').trim().toLowerCase();
+
+function resolveDay(arg = 'today') {
+  if (arg === 'today') return ds(new Date());
+  if (arg === 'tomorrow') return ds(addDays(new Date(), 1));
+  if (/^\d{4}-\d{2}-\d{2}$/.test(arg) && ds(parseDay(arg)) === arg) return arg;
+  throw new Error(`bad day "${arg}": use today, tomorrow or YYYY-MM-DD`);
+}
+
+async function weekPage(dayISO, strategist) {
+  const id = strategist?.weeks?.[ds(mondayOf(parseDay(dayISO)))];
+  if (!id) return null;
+  return (await rest(`vision_docs?select=*&id=eq.${id}&deleted_at=is.null`))?.[0] || null;
+}
+
+// Same page the app would create when you first open that week.
+async function createWeekPage(dayISO) {
+  const start = mondayOf(parseDay(dayISO));
+  const end = addDays(start, 6);
+  const title = `${shortDay(start)} – ${start.getMonth() === end.getMonth() ? end.getDate() : shortDay(end)}`;
+  const content = Array.from({ length: 7 }, (_, i) => {
+    const d = addDays(start, i);
+    return `<h3 data-day="${ds(d)}">${d.toLocaleDateString('en-US', { weekday: 'short' })} · ${shortDay(d)}</h3><p><br></p>`;
+  }).join('');
+  const month = ds(addDays(start, 3)).slice(0, 7);
+  const last = (await rest(`vision_docs?select=sort_order&user_id=eq.${USER}&notebook=eq.Planner&month=eq.${month}&order=sort_order.desc&limit=1`))?.[0];
+  const [page] = await rest('vision_docs', {
+    method: 'POST',
+    headers: { Prefer: 'return=representation' },
+    body: JSON.stringify({ user_id: USER, month, title, summary: '', content, color: '#0ea5e9', sort_order: (last?.sort_order || 0) + 1 }),
+  });
+  // Re-read right before writing so we only add the week mapping to the latest blob.
+  const st = (await rest(`vision_settings?select=strategist&user_id=eq.${USER}`))?.[0]?.strategist || {};
+  await rest(`vision_settings?user_id=eq.${USER}`, {
+    method: 'PATCH',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({ strategist: { ...st, weeks: { ...(st.weeks || {}), [ds(start)]: page.id } }, updated_at: new Date().toISOString() }),
+  });
+  return page;
+}
+
+// Apply `edit(sectionHtml)` to one day's section and save. The page as it was goes into
+// version history first, and the save only lands if nobody else changed the page meanwhile.
+async function editDay(dayISO, edit, { create = false } = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const st = (await rest(`vision_settings?select=strategist&user_id=eq.${USER}`))?.[0]?.strategist;
+    const page = (await weekPage(dayISO, st)) || (create ? await createWeekPage(dayISO) : null);
+    if (!page) throw new Error(`no planner page for the week of ${dayISO}`);
+    const parts = (page.content || '').split(/(?=<h3[^>]*data-day=)/);
+    const i = parts.findIndex((x) => x.startsWith('<h3') && x.slice(0, x.indexOf('>')).includes(`data-day="${dayISO}"`));
+    if (i < 0) throw new Error(`the planner page has no heading for ${dayISO}`);
+    const cut = parts[i].indexOf('</h3>') + 5;
+    const body = parts[i].slice(cut);
+    const next = edit(body);
+    if (next === body) return false;
+    parts[i] = parts[i].slice(0, cut) + next;
+    await rest('vision_doc_snapshots', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({ user_id: USER, doc_id: page.id, title: page.title, summary: page.summary || '', content: page.content || '' }),
+    });
+    const saved = await rest(`vision_docs?id=eq.${page.id}&updated_at=eq.${encodeURIComponent(page.updated_at)}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({ content: parts.join(''), updated_at: new Date().toISOString() }),
+    });
+    if (saved?.length) return true;
+  }
+  throw new Error('the planner kept changing while saving, try again');
+}
+
+const TASK_RE = /<li[^>]*class="doc-task"[^>]*data-checked="(true|false)"[^>]*>([\s\S]*?)<\/li>/g;
+
+async function showTasks(dayISO) {
+  const st = (await rest(`vision_settings?select=strategist&user_id=eq.${USER}`))?.[0]?.strategist;
+  const page = await weekPage(dayISO, st);
+  const day = page ? parsePlanner(page.content || '').find((d) => d.date === dayISO) : null;
+  console.log(JSON.stringify({ date: dayISO, tasks: day?.tasks || [], ...(day?.notes ? { notes: day.notes } : {}) }, null, 2));
+}
+
+async function addTasks(dayISO) {
+  if (dayISO < ds(new Date())) throw new Error(`${dayISO} is in the past`);
+  const input = JSON.parse(await readStdin());
+  if (!Array.isArray(input) || !input.every((t) => typeof t === 'string')) throw new Error('expected a JSON array of strings');
+  await editDay(dayISO, (body) => {
+    const have = new Set([...body.matchAll(TASK_RE)].map((t) => normTask(stripHtml(t[2]))));
+    const lis = [];
+    for (const t of input) {
+      const text = t.replace(/\s+/g, ' ').trim();
+      if (!text || have.has(normTask(text))) continue;
+      have.add(normTask(text));
+      lis.push(`<li class="doc-task" data-checked="false">${escHtml(text)}</li>`);
+    }
+    if (!lis.length) return body;
+    // Grow a list that ends the day's section; otherwise start a new one at the end.
+    const tail = body.match(/<\/ul>((?:\s|<p><br\s*\/?><\/p>)*)$/);
+    if (tail && body.lastIndexOf('<ul') === body.lastIndexOf('<ul class="doc-tasks">')) return body.slice(0, tail.index) + lis.join('') + body.slice(tail.index);
+    const kept = body.replace(/(?:\s|<p><br\s*\/?><\/p>)+$/, '');
+    return `${kept}<ul class="doc-tasks">${lis.join('')}</ul><p><br></p>`;
+  }, { create: true });
+  await showTasks(dayISO);
+}
+
+async function changeTask(action, dayISO, text) {
+  if (!text) throw new Error('give the exact task text');
+  let hit = false;
+  await editDay(dayISO, (body) => body.replace(TASK_RE, (li, checked, inner) => {
+    if (hit || normTask(stripHtml(inner)) !== normTask(text)) return li;
+    hit = true;
+    if (action === 'remove') return '';
+    return li.replace(`data-checked="${checked}"`, `data-checked="${action === 'check'}"`);
+  }).replace(/<ul class="doc-tasks">\s*<\/ul>/g, '<p><br></p>'));
+  if (!hit) throw new Error(`no task "${text}" on ${dayISO}`);
+  await showTasks(dayISO);
 }
 
 // ---- the agreed daily plan (3.5 / 3.5 / 3, gym at 11) ------------------------
@@ -142,14 +269,20 @@ async function data() {
   const stages = st.stages || [];
   const active = stages.find((x) => !x.done) || stages.at(-1) || null;
   const coach = Array.isArray(s.coach) ? s.coach : [];
-  const weekDocId = st.weeks?.[ds(monday)];
+  // Only yesterday, today and later count as live. Older unfinished tasks are left out on
+  // purpose: they're history, and reading them out as current to-dos was misleading.
+  const yesterday = ds(addDays(now, -1));
+  const tomorrow = ds(addDays(now, 1));
   let planner = [];
-  if (weekDocId) {
-    try {
-      const doc = (await rest(`vision_docs?select=content&id=eq.${weekDocId}`))?.[0];
-      if (doc?.content) planner = parsePlanner(doc.content);
-    } catch { /* planner is optional */ }
-  }
+  let plannerLoaded = true;
+  try {
+    const ids = [...new Set([yesterday, today, tomorrow].map((d) => st.weeks?.[ds(mondayOf(parseDay(d)))]).filter(Boolean))];
+    if (ids.length) {
+      const pages = await rest(`vision_docs?select=content&id=in.(${ids.join(',')})&deleted_at=is.null`);
+      planner = pages.flatMap((p) => parsePlanner(p.content || ''));
+    }
+  } catch { plannerLoaded = false; }
+  const plannerDay = (date) => planner.find((d) => d.date === date) || { date, tasks: [] };
   const timer = s.live_timer && typeof s.live_timer.start === 'number' ? s.live_timer : null;
   // A timer older than 14h is a stale leftover (app closed mid-session) — ignore it.
   const timerMins = timer ? Math.round((Date.now() - timer.start) / 60000) : 0;
@@ -181,10 +314,12 @@ async function data() {
     best_day_last_60: Object.entries(byDay).sort((a, b) => b[1] - a[1]).map(([date, h]) => ({ date, hours: r1(h) }))[0] || null,
     last_14_days: last14,
     active_stage: active,
-    planner_today: planner.find((d) => d.date === today) || null,
-    planner_unfinished_earlier_this_week: planner.filter((d) => d.date < today).flatMap((d) => d.tasks.filter((t) => !t.done).map((t) => ({ day: d.day, text: t.text }))),
-    planner_done_this_week: planner.flatMap((d) => d.tasks.filter((t) => t.done).map((t) => ({ day: d.day, text: t.text }))),
-    planner_upcoming_this_week: planner.filter((d) => d.date > today && (d.tasks.length || d.notes)),
+    planner_loaded: plannerLoaded,
+    planner_today: plannerDay(today),
+    planner_tomorrow: plannerDay(tomorrow),
+    planner_yesterday_unfinished: plannerDay(yesterday).tasks.filter((t) => !t.done).map((t) => t.text),
+    planner_done_this_week: planner.filter((d) => d.date >= ds(monday)).flatMap((d) => d.tasks.filter((t) => t.done).map((t) => ({ day: d.day, text: t.text }))),
+    goal_focus: readGoals().focus || null,
     weekly_goals: (st.goals?.weekly || []).map((g) => ({ text: g.text, done: !!g.done })),
     monthly_goals: (st.goals?.monthly || []).map((g) => ({ text: g.text, done: !!g.done })),
     strategist_notes: (st.notes || []).map((n) => n.text),
@@ -242,7 +377,7 @@ function speakableTimes(text) {
 }
 const spokenClock = (d) => { const h = d.getHours(), m = d.getMinutes(); return speakableTimes(`${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`); };
 
-function speak(text) {
+function speak(text, patch = {}) {
   const clean = speakableTimes(text.replace(/[*#`_>|]/g, '').replace(/\s+/g, ' ').trim());
   const short = clean.length > 180 ? clean.slice(0, 177) + '…' : clean;
   try {
@@ -251,21 +386,35 @@ function speak(text) {
   const voice = pickVoice();
   const args = [...(voice ? ['-v', voice] : []), '-r', process.env.COACH_RATE || '205', clean];
   try { execFileSync('/usr/bin/say', args); } catch { /* muted / no audio */ }
-  const st = readState(); st.lastSpokeAt = Date.now(); writeState(st);
+  writeState({ ...readState(), lastSpokeAt: Date.now(), ...patch });
 }
 
 // ---- the 15-minute nudger -----------------------------------------------------
 // Used only if the morning check-in didn't write today's lines. Kept about goals and
 // progress, not "press Start" alarms.
 const FALLBACK_IDLE = [
-  'Mate, {hours} hours in today. What is the next task on your list? Give it this block.',
-  'Mate, it is {time}. The plan for today is in your planner. Pick the first unchecked task and give it one focused block.',
+  'Mate, {hours} hours in today. Give the most important thing this block.',
+  'Mate, it is {time}. One focused block now changes how the whole day feels.',
   'Mate, the mood comes after you start, not before. One block on the most important task, then see how you feel.',
   'Mate, {hours} hours so far. Every hour logged today is a vote for the person you are building.',
 ];
 const FALLBACK_RUNNING = [
   'Mate, {hours} hours on the board today. Stay with this block.',
 ];
+
+// Goal reminders live in scripts/coach-goals.json (gitignored: personal, repo is public).
+function readGoals() {
+  try { return JSON.parse(readFileSync(join(root, 'scripts', 'coach-goals.json'), 'utf8')); } catch { return {}; }
+}
+// Built from the live planner at the moment of speaking, so they can't go stale.
+const TASK_LINES = [
+  'Mate, from today\'s list: {task}.',
+  'Mate, {open} left on today\'s list. How about this one: {task}.',
+  'Mate, it is {time}. One to move forward now: {task}.',
+];
+const NO_LIST_LINE = 'Mate, there is nothing on today\'s list yet. Tell Claude what matters today and it will write the list for you.';
+const ALL_DONE_LINE = 'Mate, everything on today\'s list is done. Keep the momentum, or line up tomorrow\'s tasks.';
+const PLAN_TOMORROW_LINE = 'Mate, tomorrow\'s list is still empty. Two minutes with Claude now and you wake up knowing the first task.';
 
 async function nudge() {
   const now = new Date();
@@ -275,34 +424,62 @@ async function nudge() {
   if (h < start || h >= end) return console.log('outside hours');
   const st = readState();
   if (st.pausedUntil && Date.now() < st.pausedUntil) return console.log('paused');
-  // Don't talk right after a Claude check-in or another nudge.
-  if (st.lastSpokeAt && Date.now() - st.lastSpokeAt < 10 * 60000) return console.log('spoke recently');
+  // Runs every 7.5 min. Regular reminders keep their 15-minute rhythm; goal reminders
+  // go in the gaps between them, so they add to the regular ones and never replace them.
+  const since = (t) => (t ? (Date.now() - t) / 60000 : Infinity);
+  if (since(st.lastCheckinAt) < 10) return console.log('check-in spoke recently');
+  const regularDue = since(st.lastRegularAt) >= 14;
+  const goalLines = (readGoals().lines || []).filter((l) => typeof l === 'string' && l.trim());
+  const goalDue = !regularDue && goalLines.length > 0 && since(st.lastGoalAt) >= 28 && since(st.lastSpokeAt) >= 5;
+  if (!regularDue && !goalDue) return console.log('not due');
 
   const d = await data();
   const hours = d.today_hours_including_running_timer;
   if (hours >= d.target_hours_per_day) return console.log('target hit');
   // Gym, meals, prayer and family time are protected: never talk over them.
   if (d.is_quiet_window) return console.log(`quiet: ${d.now_in_plan}`);
+  const open = d.planner_today.tasks.filter((t) => !t.done);
+  // Move through the open tasks, so one that never gets ticked off doesn't block the rest.
+  const taskTurn = st.idxKey === `${d.today}:idle` ? Math.floor((st.idx || 0) / 2) : 0;
+  const task = (open[taskTurn % (open.length || 1)]?.text || '').replace(/[.!?\s]+$/, '');
   const fill = (line) => line
+    .replaceAll('{task}', () => task)
+    .replaceAll('{open}', open.length === 1 ? '1 task' : `${open.length} tasks`)
     .replaceAll('{hours}', String(hours))
     .replaceAll('{left}', String(r1(d.target_hours_per_day - hours)))
     .replaceAll('{time}', spokenClock(now))
     .replaceAll('{need}', String(d.next_checkpoint ? d.next_checkpoint.still_needed : r1(d.target_hours_per_day - hours)))
     .replaceAll('{checkpoint}', d.next_checkpoint ? speakableTimes(d.next_checkpoint.by.replace(/(\d)(am|pm)$/, '$1 $2')).replace(/ (am|pm)$/i, (x) => x.toUpperCase()) : 'tonight');
 
-  let pool;
+  if (goalDue) {
+    if (d.timer_running) return console.log('working');
+    // Carries on across days, so you hear every line before any repeats.
+    const usable = goalLines.filter((l) => task || !l.includes('{task}'));
+    const i = st.goalIdx || 0;
+    speak(fill(usable[i % usable.length]), { lastGoalAt: Date.now(), goalIdx: i + 1 });
+    return;
+  }
+
+  const key = `${d.today}:${d.timer_running ? 'run' : 'idle'}`;
+  const idx = st.idxKey === key ? (st.idx || 0) : 0;
+  let line;
   if (d.timer_running) {
     // While working: stay quiet, except a short progress line about once an hour.
     if (now.getMinutes() >= 15) return console.log('working');
-    pool = FALLBACK_RUNNING;
+    line = FALLBACK_RUNNING[idx % FALLBACK_RUNNING.length];
   } else {
     const ai = d.todays_nudge_lines.filter((l) => typeof l === 'string' && l.trim());
-    pool = ai.length ? ai : FALLBACK_IDLE;
+    const pool = ai.length ? ai : FALLBACK_IDLE;
+    // Every second reminder comes straight from the live to-do list.
+    const turn = Math.floor(idx / 2);
+    line = pool[turn % pool.length];
+    if (idx % 2 === 0 && d.planner_loaded) {
+      if (h >= 21 && !d.planner_tomorrow.tasks.length && turn % 2 === 0) line = PLAN_TOMORROW_LINE;
+      else if (open.length) line = TASK_LINES[turn % TASK_LINES.length];
+      else line = d.planner_today.tasks.length ? ALL_DONE_LINE : NO_LIST_LINE;
+    }
   }
-  const key = `${d.today}:${d.timer_running ? 'run' : 'idle'}`;
-  const idx = st.idxKey === key ? (st.idx || 0) : 0;
-  speak(fill(pool[idx % pool.length]));
-  const st2 = readState(); st2.idxKey = key; st2.idx = idx + 1; writeState(st2);
+  speak(fill(line), { lastRegularAt: Date.now(), idxKey: key, idx: idx + 1 });
 }
 
 async function saveNudges() {
@@ -318,15 +495,18 @@ async function saveNudges() {
   console.log(`saved ${lines.length} nudge lines`);
 }
 
-const [cmd, arg] = process.argv.slice(2);
+const [cmd, arg, ...more] = process.argv.slice(2);
 try {
   if (cmd === 'data') console.log(JSON.stringify(await data(), null, 2));
   else if (cmd === 'post') await post(arg || 'note');
   else if (cmd === 'nudges') await saveNudges();
-  else if (cmd === 'speak') speak(await readStdin());
+  else if (cmd === 'speak') speak(await readStdin(), { lastCheckinAt: Date.now() });
   else if (cmd === 'nudge') await nudge();
+  else if (cmd === 'tasks') await showTasks(resolveDay(arg));
+  else if (cmd === 'add') await addTasks(resolveDay(arg));
+  else if (cmd === 'check' || cmd === 'uncheck' || cmd === 'remove') await changeTask(cmd, resolveDay(arg), more.join(' '));
   else if (cmd === 'pause') { const st = readState(); st.pausedUntil = Date.now() + Number(arg || 60) * 60000; writeState(st); console.log(`paused ${arg || 60} min`); }
-  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | pause <mins>'); process.exit(2); }
+  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|remove <day> <task> | pause <mins>'); process.exit(2); }
 } catch (e) {
   console.error(String(e?.message || e));
   process.exit(1);

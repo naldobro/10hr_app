@@ -1328,6 +1328,7 @@ export function DocEditor({
   onOpenDoc,
   onCreateInlinePage,
   nested = false,
+  onDirty,
 }: {
   doc: VisionDoc;
   onChange: (patch: Partial<VisionDoc>, persist: boolean) => void;
@@ -1341,6 +1342,8 @@ export function DocEditor({
   onCreateInlinePage?: () => Promise<{ id: string; title: string } | null>;
   /** True when shown inside a linked-page window — hides destructive + nesting controls. */
   nested?: boolean;
+  /** Fires on every edit, before its debounced save: the parent holds off remote refreshes. */
+  onDirty?: () => void;
 }) {
   const summaryRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -1566,6 +1569,7 @@ export function DocEditor({
   };
 
   const scheduleSave = () => {
+    onDirty?.();
     setStatus('saving');
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {

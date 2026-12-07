@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { StrategistState, StrategistStage, StrategistGoal, StrategistNote, VisionDoc } from '../types';
 import { db } from '../lib/database';
+import { supabase } from '../lib/supabase';
 import { daysUntil, fmtDayMonth, urgency, iso, todayMidnight } from '../lib/visionUtils';
 import {
   normalizeStrategist,
@@ -150,6 +151,7 @@ export default function CreativeStrategistTab() {
       if (dbDown) return;
       if (saveTimer.current) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => {
+        saveTimer.current = null;
         db.visionSettings
           .upsert({ strategist: next })
           .catch(() => flash('Could not save — run the strategist migration'));
@@ -239,11 +241,28 @@ export default function CreativeStrategistTab() {
     [dbDown, flash]
   );
 
+  // Unsaved typing in the open editor / page saves still in flight. While either is
+  // true, a copy fetched from the server must not replace what's on screen.
+  const editorDirty = useRef(false);
+  const docSaves = useRef(0);
   const updateDoc = useCallback(
     (id: string, patch: Partial<VisionDoc>, persist: boolean) => {
       setDocs((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+      if (persist) editorDirty.current = false;
       if (persist && !dbDown) {
-        db.visionDocs.update(id, patch).catch(() => flash('Could not save the page'));
+        docSaves.current++;
+        db.visionDocs
+          .update(id, patch)
+          .then((row) => {
+            setDocs((prev) => prev.map((d) => (d.id === id ? { ...d, updated_at: row.updated_at } : d)));
+          })
+          .catch(() => {
+            editorDirty.current = true; // still only on this screen: don't let a refresh replace it
+            flash('Could not save the page');
+          })
+          .finally(() => {
+            docSaves.current--;
+          });
       }
     },
     [dbDown, flash]
@@ -275,6 +294,16 @@ export default function CreativeStrategistTab() {
       if (ensuringRef.current.has(startISO)) return mapped ?? null; // a create is already in flight
       ensuringRef.current.add(startISO);
       try {
+        // The coach (or another device) may have made this week's page since we loaded.
+        if (!mapped && !dbDown) {
+          const remoteId = normalizeStrategist((await db.visionSettings.get().catch(() => null))?.strategist).weeks[startISO];
+          const existing = remoteId ? await db.visionDocs.getById(remoteId).catch(() => null) : null;
+          if (remoteId && existing && !existing.deleted_at) {
+            addDocs([existing]);
+            commit({ ...stratRef.current, weeks: { ...stratRef.current.weeks, [startISO]: remoteId } }, { history: false });
+            return remoteId;
+          }
+        }
         const { label } = weekRange(startISO);
         const id = await addDoc(monthBucket(startISO), label, seedDayHeadersHTML(startISO));
         if (id) commit({ ...stratRef.current, weeks: { ...stratRef.current.weeks, [startISO]: id } }, { history: false });
@@ -305,6 +334,53 @@ export default function CreativeStrategistTab() {
   }, [settingsLoaded, viewWeek, ensureWeek]);
 
   const weekDoc = useMemo(() => docs.find((d) => d.id === weekDocId) || null, [docs, weekDocId]);
+
+  // ---------- live sync: pick up tasks the coach or another device wrote ----------
+  // Without this, an open page would keep an old copy and the next keystroke would
+  // save it over the new tasks. `editorRev` remounts the (uncontrolled) editor.
+  const [editorRev, setEditorRev] = useState(0);
+  const markDirty = useCallback(() => {
+    editorDirty.current = true;
+  }, []);
+  const thisWeekRef = useRef(weekStartISO(new Date()));
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  useEffect(() => {
+    if (!weekDocId || dbDown) return;
+    let alive = true;
+    const busy = () => editorDirty.current || docSaves.current > 0;
+    const sync = async () => {
+      // Left open past Sunday night: move on to the new week.
+      const nowWeek = weekStartISO(new Date());
+      if (nowWeek !== thisWeekRef.current && !expandedRef.current) {
+        const old = thisWeekRef.current;
+        thisWeekRef.current = nowWeek;
+        setViewWeek((v) => (v === old ? nowWeek : v));
+      }
+      if (busy()) return;
+      const remote = await db.visionDocs.getById(weekDocId).catch(() => null);
+      if (!alive || !remote || remote.deleted_at || busy()) return;
+      const local = docsRef.current.find((d) => d.id === weekDocId);
+      if (!local || new Date(remote.updated_at) <= new Date(local.updated_at)) return;
+      setDocs((prev) => prev.map((d) => (d.id === weekDocId ? remote : d)));
+      if (remote.content !== local.content || remote.summary !== local.summary) setEditorRev((n) => n + 1);
+    };
+    sync();
+    const timer = setInterval(sync, 30_000);
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    const channel = supabase
+      .channel('strategist-planner-sync')
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'vision_docs', filter: `id=eq.${weekDocId}` }, sync)
+      .subscribe();
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', sync);
+      supabase.removeChannel(channel);
+    };
+  }, [weekDocId, dbDown]);
 
   // ---------- stage helpers ----------
   const activeIdx = activeStageIndex(strat.stages);
@@ -368,6 +444,8 @@ export default function CreativeStrategistTab() {
               onNext={() => setViewWeek(iso(new Date(new Date(viewWeek).getTime() + 7 * 86400000)))}
               onToday={() => setViewWeek(weekStartISO(new Date()))}
               onUpdate={updateDoc}
+              onDirty={markDirty}
+              rev={editorRev}
             />
           )}
           {expanded === 'goals' && <GoalsView goals={strat.goals} onChange={setGoals} />}
@@ -792,6 +870,8 @@ function PlannerView({
   onNext,
   onToday,
   onUpdate,
+  onDirty,
+  rev,
 }: {
   weekISO: string;
   doc: VisionDoc | null;
@@ -799,6 +879,8 @@ function PlannerView({
   onNext: () => void;
   onToday: () => void;
   onUpdate: (id: string, patch: Partial<VisionDoc>, persist: boolean) => void;
+  onDirty: () => void;
+  rev: number;
 }) {
   const { label } = weekRange(weekISO);
   const isThisWeek = weekISO === weekStartISO(new Date());
@@ -841,7 +923,7 @@ function PlannerView({
       }
     }, 120);
     return () => clearTimeout(t);
-  }, [docId, isThisWeek]);
+  }, [docId, isThisWeek, rev]);
 
   return (
     <div className="h-full flex flex-col">
@@ -867,8 +949,9 @@ function PlannerView({
       <div ref={scrollRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {fixedDoc ? (
           <DocEditor
-            key={fixedDoc.id}
+            key={`${fixedDoc.id}:${rev}`}
             doc={fixedDoc}
+            onDirty={onDirty}
             onChange={(patch, persist) =>
               onUpdate(
                 fixedDoc.id,
