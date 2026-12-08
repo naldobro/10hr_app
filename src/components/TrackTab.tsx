@@ -11,6 +11,7 @@ import TimelineGraph from './TimelineGraph';
 import TodayFocus from './TodayFocus';
 import CoachCard from './CoachCard';
 import ControlsPanel from './ControlsPanel';
+import { TIMER_EVENT } from '../lib/liveTimer';
 import MilestoneQuote from './MilestoneQuote';
 import TodayHabits from './TodayHabits';
 import {
@@ -398,6 +399,18 @@ export default function TrackTab({ currentMonth }: TrackTabProps) {
       setWorkedHours(0);
     }
   };
+
+  // A timer stopped from outside (asking Claude, another device) has just logged a session.
+  const reloadRef = useRef(() => {});
+  reloadRef.current = () => {
+    loadSessions().catch(() => {});
+    loadMonthData().catch(() => {});
+  };
+  useEffect(() => {
+    const reload = () => reloadRef.current();
+    window.addEventListener(TIMER_EVENT, reload);
+    return () => window.removeEventListener(TIMER_EVENT, reload);
+  }, []);
 
   const checkMilestone = async (hours: number) => {
     const milestones = [3, 6, 8, 10, 13];

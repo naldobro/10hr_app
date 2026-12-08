@@ -3,15 +3,8 @@ import { Play, Square, Plus } from 'lucide-react';
 import { WorkSession } from '../types';
 import { MODES, MODE_MAP, textOn } from '../lib/modes';
 import { applyModeGlow } from '../lib/modeGlow';
-import { db } from '../lib/database';
+import { beginTimer, endTimer, readTimer, TIMER_EVENT } from '../lib/liveTimer';
 
-// Mirror the running timer to Supabase so the local coach nudger knows you're
-// working (and stays quiet). Best-effort: silently ignored before the migration.
-const syncLiveTimer = (t: { start: number; mode: string } | null) => {
-  db.visionSettings.upsert({ live_timer: t }).catch(() => {});
-};
-
-const TIMER_STORAGE_KEY = 'active_timer';
 const MODE_STORAGE_KEY = 'selected_mode';
 
 function formatTimerDisplay(seconds: number) {
@@ -83,22 +76,24 @@ export default function ControlsPanel({ onAddSession, isLoading = false, session
     applyModeGlow(isTimerRunning ? selectedMode : null);
   }, [isTimerRunning, selectedMode]);
 
-  // Restore an in-progress timer (survives reloads), including which mode it belongs to.
+  // Restore an in-progress timer (survives reloads), and follow one started or stopped
+  // from outside this window.
   useEffect(() => {
-    const saved = localStorage.getItem(TIMER_STORAGE_KEY);
-    if (saved) {
-      try {
-        const { start, mode } = JSON.parse(saved);
-        if (start && typeof start === 'number') {
-          setTimerStart(start);
-          setIsTimerRunning(true);
-          setElapsedSeconds(Math.floor((Date.now() - start) / 1000));
-          if (mode && MODE_MAP[mode]) setSelectedMode(mode);
-        }
-      } catch {
-        localStorage.removeItem(TIMER_STORAGE_KEY);
-      }
-    }
+    const load = () => {
+      const t = readTimer();
+      setTimerStart(t ? t.start : null);
+      setIsTimerRunning(!!t);
+      setElapsedSeconds(t ? Math.max(0, Math.floor((Date.now() - t.start) / 1000)) : 0);
+      if (t && MODE_MAP[t.mode]) setSelectedMode(t.mode);
+    };
+    const onOutsideChange = () => {
+      load();
+      setShowFinishModal(false);
+      setValidationError('');
+    };
+    load();
+    window.addEventListener(TIMER_EVENT, onOutsideChange);
+    return () => window.removeEventListener(TIMER_EVENT, onOutsideChange);
   }, []);
 
   useEffect(() => {
@@ -161,16 +156,14 @@ export default function ControlsPanel({ onAddSession, isLoading = false, session
     setTimerStart(now);
     setElapsedSeconds(0);
     setValidationError('');
-    localStorage.setItem(TIMER_STORAGE_KEY, JSON.stringify({ start: now, mode: selectedMode }));
-    syncLiveTimer({ start: now, mode: selectedMode });
+    beginTimer({ start: now, mode: selectedMode });
   };
 
   const clearTimerState = () => {
     setIsTimerRunning(false);
     setTimerStart(null);
     setElapsedSeconds(0);
-    localStorage.removeItem(TIMER_STORAGE_KEY);
-    syncLiveTimer(null);
+    endTimer();
     document.title = '10hr';
   };
 

@@ -11,6 +11,9 @@
 //   node scripts/coach.mjs tasks [day]   -> shows a day's to-do list (day: today | tomorrow | YYYY-MM-DD)
 //   node scripts/coach.mjs add <day>     -> reads a JSON array of tasks on stdin, appends them to that day
 //   node scripts/coach.mjs check|uncheck|remove <day> <exact task text>
+//   node scripts/coach.mjs start [basket] -> starts the app's timer (work | content | outreach | learning | variable)
+//   node scripts/coach.mjs stop          -> stops the timer and logs the session
+//   node scripts/coach.mjs discard       -> stops the timer without logging anything
 //   node scripts/coach.mjs pause <mins>  -> silence the nudger for a while (prayer, family, meal)
 // Reads VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY from the project's .env.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -184,6 +187,86 @@ async function changeTask(action, dayISO, text) {
   }).replace(/<ul class="doc-tasks">\s*<\/ul>/g, '<p><br></p>'));
   if (!hit) throw new Error(`no task "${text}" on ${dayISO}`);
   await showTasks(dayISO);
+}
+
+// ---- timer -------------------------------------------------------------------
+// The app follows vision_settings.live_timer (src/lib/liveTimer.ts), so writing it here
+// starts or stops the timer on screen.
+const BASKETS = { work: 'Work', content: 'Content', outreach: 'Outreach', learning: 'Learning', variable: 'Variable Efforts' };
+const STALE_TIMER_MS = 14 * 3600000;
+const clockOf = (ms) => new Date(ms).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+
+async function getTimer() {
+  const t = (await rest(`vision_settings?select=live_timer&user_id=eq.${USER}`))?.[0]?.live_timer;
+  return t && typeof t.start === 'number' ? t : null;
+}
+
+// Only writes if the timer is still the one we read, so it can't undo a click in the app.
+async function setTimer(from, to) {
+  const same = from ? `live_timer->>start=eq.${from.start}` : 'live_timer->>start=is.null';
+  const rows = await rest(`vision_settings?user_id=eq.${USER}&${same}&select=user_id`, {
+    method: 'PATCH',
+    headers: { Prefer: 'return=representation' },
+    body: JSON.stringify({ live_timer: to, updated_at: new Date().toISOString() }),
+  });
+  if (!rows?.length) throw new Error('the timer was changed in the app at the same moment, check it and try again');
+}
+
+async function startTimer(mode = 'work') {
+  if (!Object.hasOwn(BASKETS, mode)) throw new Error(`unknown basket "${mode}": use ${Object.keys(BASKETS).join(', ')}`);
+  const t = await getTimer();
+  if (t) throw new Error(`a ${BASKETS[t.mode] || t.mode} timer is already running since ${clockOf(t.start)}: stop or discard it first`);
+  const start = Date.now();
+  await setTimer(null, { start, mode });
+  console.log(`${BASKETS[mode]} timer started at ${clockOf(start)}`);
+}
+
+async function stopTimer(log) {
+  const t = await getTimer();
+  if (!t) throw new Error('no timer is running');
+  if (!log) {
+    await setTimer(t, null);
+    return console.log(`timer from ${clockOf(t.start)} discarded, nothing logged`);
+  }
+  const now = new Date();
+  if (now - t.start >= STALE_TIMER_MS) throw new Error(`this timer has been on since ${clockOf(t.start)}, so it was probably forgotten: ask when they really stopped, then finish it in the app with the right times, or discard it`);
+  // Whole minutes, rounded like the app's finish screen. Past midnight it becomes one block per day.
+  const began = new Date(t.start);
+  const mins = (d) => Math.round(d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60);
+  const blocks = (ds(began) === ds(now)
+    ? [{ date: ds(now), from: mins(began), to: mins(now) }]
+    : [{ date: ds(began), from: mins(began), to: 1440 }, { date: ds(now), from: 0, to: mins(now) }]
+  ).filter((b) => b.to > b.from);
+  if (!blocks.length) {
+    await setTimer(t, null);
+    return console.log('timer stopped, under a minute so nothing was logged');
+  }
+  const label = BASKETS[t.mode] || 'Work';
+  const color = BASKETS[t.mode] ? t.mode : 'work';
+  const eps = 0.001; // times are stored as 4-byte floats
+  for (const b of blocks) {
+    const day = await rest(`work_sessions?select=start_time,end_time,label&user_id=eq.${USER}&date=eq.${b.date}`);
+    const hit = day.find((x) => b.from / 60 < x.end_time - eps && b.to / 60 > x.start_time + eps);
+    if (hit) throw new Error(`not logged, it overlaps "${hit.label}" (${hhmm(hit.start_time)}-${hhmm(hit.end_time)}) on ${b.date}. The timer is still running: finish it in the app, or discard it`);
+  }
+  await rest('work_sessions', {
+    method: 'POST',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify(blocks.map((b) => ({ user_id: USER, date: b.date, start_time: b.from / 60, end_time: b.to / 60, label, color }))),
+  });
+  let total = 0;
+  for (const b of blocks) {
+    const day = await rest(`work_sessions?select=start_time,end_time&user_id=eq.${USER}&date=eq.${b.date}`);
+    total = day.reduce((n, x) => n + x.end_time - x.start_time, 0);
+    await rest('daily_summaries?on_conflict=user_id,date', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({ user_id: USER, date: b.date, total_hours: total, updated_at: now.toISOString() }),
+    });
+  }
+  // Last, so the session is already there when the app sees the timer stop and reloads.
+  await setTimer(t, null);
+  console.log(`logged ${blocks.reduce((n, b) => n + b.to - b.from, 0)} min of ${label}, ${r1(total)}h on ${blocks.at(-1).date}`);
 }
 
 // ---- the agreed daily plan (3.5 / 3.5 / 3, gym at 11) ------------------------
@@ -505,8 +588,10 @@ try {
   else if (cmd === 'tasks') await showTasks(resolveDay(arg));
   else if (cmd === 'add') await addTasks(resolveDay(arg));
   else if (cmd === 'check' || cmd === 'uncheck' || cmd === 'remove') await changeTask(cmd, resolveDay(arg), more.join(' '));
+  else if (cmd === 'start') await startTimer(arg);
+  else if (cmd === 'stop' || cmd === 'discard') await stopTimer(cmd === 'stop');
   else if (cmd === 'pause') { const st = readState(); st.pausedUntil = Date.now() + Number(arg || 60) * 60000; writeState(st); console.log(`paused ${arg || 60} min`); }
-  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|remove <day> <task> | pause <mins>'); process.exit(2); }
+  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|remove <day> <task> | start [basket] | stop | discard | pause <mins>'); process.exit(2); }
 } catch (e) {
   console.error(String(e?.message || e));
   process.exit(1);

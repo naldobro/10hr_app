@@ -472,6 +472,18 @@ export const db = {
   },
 
   visionSettings: {
+    // Just the running timer: polled often, so it skips the rest of the row.
+    getLiveTimer: async (): Promise<VisionSettings['live_timer']> => {
+      const { data, error } = await supabase
+        .from('vision_settings')
+        .select('live_timer')
+        .eq('user_id', SINGLE_USER_ID)
+        .maybeSingle();
+
+      if (error) throw error;
+      return data?.live_timer ?? null;
+    },
+
     get: async (): Promise<VisionSettings | null> => {
       const { data, error } = await supabase
         .from('vision_settings')

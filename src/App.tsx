@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { db } from './lib/database';
+import { startLiveTimerSync } from './lib/liveTimer';
 import { undoManager } from './lib/undoManager';
 import type { FocusPillar, StrategistStage } from './types';
 import Navigation from './components/Navigation';
@@ -25,6 +26,9 @@ function App() {
   const [activeTab, setActiveTab] = useState<'track' | 'statistics' | 'vision' | 'strategist'>('track');
   const [currentMonth, setCurrentMonth] = useState(new Date());
   const [streakDays, setStreakDays] = useState(0);
+
+  // Follow a timer started or stopped elsewhere (asking Claude, another device) on every tab.
+  useEffect(() => startLiveTimerSync(), []);
 
   // The active Creative Strategist stage names the nav tab. Owned here so the
   // label shows on every tab; kept in sync with the tab via localStorage (seed)
