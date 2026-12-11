@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { WorkSession } from '../types';
 import { MODES, resolveColor, textOn } from '../lib/modes';
+import { readTimer } from '../lib/liveTimer';
+import { BlockCards, ColoredSpan, PlanBands } from './DayPlanLayer';
 
 interface TimelineGraphProps {
   sessions: WorkSession[];
@@ -20,11 +22,15 @@ export default function TimelineGraph({ sessions, currentDay, onDeleteSession, o
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [sessionToDelete, setSessionToDelete] = useState<string | null>(null);
   const [edit, setEdit] = useState<EditDraft | null>(null);
+  const [liveTimer, setLiveTimer] = useState(readTimer);
 
   useEffect(() => {
+    // The running timer lives in localStorage (see liveTimer.ts); re-read it often so a
+    // block fills up live, whether the timer was started here, on another device or by the coach.
     const interval = setInterval(() => {
       setCurrentTime(new Date());
-    }, 30000);
+      setLiveTimer(readTimer());
+    }, 15000);
 
     return () => clearInterval(interval);
   }, []);
@@ -45,6 +51,22 @@ export default function TimelineGraph({ sessions, currentDay, onDeleteSession, o
 
   const isToday =
     new Date(currentDay).toDateString() === new Date().toDateString();
+
+  // --- the day plan: worked stretches, including a running timer ---
+  const localDay = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const todayStr = localDay(currentTime);
+  const planNow = isToday ? getCurrentHour() : currentDay < todayStr ? 24 : -1;
+  const planSpans: ColoredSpan[] = todaySessions.map((s) => ({
+    from: s.start_time,
+    to: s.end_time,
+    color: getBlockColor(s.color),
+  }));
+  if (isToday && liveTimer) {
+    const began = new Date(liveTimer.start);
+    const from = localDay(began) === todayStr ? began.getHours() + began.getMinutes() / 60 : 0;
+    if (planNow > from) planSpans.push({ from, to: planNow, color: getBlockColor(liveTimer.mode), live: true });
+  }
 
   const hourMarkers = Array.from({ length: 25 }, (_, i) => i);
 
@@ -101,7 +123,9 @@ export default function TimelineGraph({ sessions, currentDay, onDeleteSession, o
     setEdit(null);
   };
 
-  const timelineHeight = Math.max(200, todaySessions.length * 80 + 60);
+  // Room for the block header lane on top and the coverage rail at the bottom.
+  const LANE = 30;
+  const timelineHeight = Math.max(230, todaySessions.length * 60 + LANE + 64);
 
   return (
     <div className="paper-card rounded-2xl paper-shadow p-3 sm:p-4 lg:p-6 paper-border">
@@ -109,6 +133,7 @@ export default function TimelineGraph({ sessions, currentDay, onDeleteSession, o
 
       <div className="relative bg-amber-50/30 dark:bg-amber-400/10 rounded-xl p-2 sm:p-4 paper-border overflow-x-auto" style={{ minHeight: `${timelineHeight}px` }}>
         <div className="relative min-w-[960px]" style={{ height: `${timelineHeight}px` }}>
+          <PlanBands spans={planSpans} now={planNow} laneHeight={LANE} />
           {hourMarkers.map((hour) => (
             <div
               key={hour}
@@ -147,7 +172,7 @@ export default function TimelineGraph({ sessions, currentDay, onDeleteSession, o
                 <div
                   key={session.id}
                   className="absolute left-0 right-0 h-12 sm:h-14 lg:h-16 group"
-                  style={{ top: `${16 + index * 60}px` }}
+                  style={{ top: `${LANE + 14 + index * 60}px` }}
                 >
                   {/* the proportional bar — click to edit (change mode / times) */}
                   <div
@@ -215,6 +240,8 @@ export default function TimelineGraph({ sessions, currentDay, onDeleteSession, o
           )}
         </div>
       </div>
+
+      <BlockCards spans={planSpans} now={planNow} isToday={isToday} />
 
       {showDeleteModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
