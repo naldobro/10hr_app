@@ -14,6 +14,10 @@
 //   node scripts/coach.mjs start [basket] -> starts the app's timer (work | content | outreach | learning | variable)
 //   node scripts/coach.mjs stop          -> stops the timer and logs the session
 //   node scripts/coach.mjs discard       -> stops the timer without logging anything
+//   node scripts/coach.mjs log <kind> [n] [note] -> records progress toward the goals (scripts/coach-progress.json):
+//                                           gig | networking | call | client | batch | trial | test. n can be negative to correct
+//   node scripts/coach.mjs progress      -> this week's and month's counts against the targets
+//   node scripts/coach.mjs journal       -> reads a note on stdin, appends it to scripts/coach-journal.md
 //   node scripts/coach.mjs pause <mins>  -> silence the nudger for a while (prayer, family, meal)
 // Reads VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY from the project's .env.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -269,42 +273,166 @@ async function stopTimer(log) {
   console.log(`logged ${blocks.reduce((n, b) => n + b.to - b.from, 0)} min of ${label}, ${r1(total)}h on ${blocks.at(-1).date}`);
 }
 
-// ---- the agreed daily plan (3.5 / 3.5 / 3, gym at 11) ------------------------
-// Checkpoints: cumulative hours that should be done by a given time. Block 1 by
-// 11:00 is the "day won" line; 10h is the target, not the pass mark.
+// ---- goal progress -----------------------------------------------------------
+// The user tells Claude what they did ("sent 3 gigs", "had a networking call"); Claude logs it
+// here. Local and gitignored: personal, and the repo is public.
+const PROGRESS_FILE = join(root, 'scripts', 'coach-progress.json');
+const JOURNAL_FILE = join(root, 'scripts', 'coach-journal.md');
+const KINDS = {
+  gig: 'gigs sent (outreach)',
+  networking: 'networking calls',
+  call: 'other calls (interviews, client calls)',
+  client: 'clients closed',
+  batch: 'client work batches finished',
+  trial: 'trial client started or closed',
+  test: 'test projects delivered',
+};
+const readProgress = () => { try { return JSON.parse(readFileSync(PROGRESS_FILE, 'utf8')); } catch { return { entries: [] }; } };
+
+function progress(now = new Date()) {
+  const today = ds(now);
+  const weekStart = ds(mondayOf(now));
+  const monthStart = today.slice(0, 8) + '01';
+  const entries = readProgress().entries || [];
+  const count = (from, to = today) => {
+    const out = Object.fromEntries(Object.keys(KINDS).map((k) => [k, 0]));
+    for (const e of entries) if (e.date >= from && e.date <= to && out[e.kind] !== undefined) out[e.kind] += Number(e.n) || 0;
+    return out;
+  };
+  const targets = readGoals().targets || {};
+  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  // Gigs are a daily number, so the week counts days that reached it.
+  const perDay = targets.week?.gig_per_day || 6;
+  const gigDays = Array.from({ length: 7 }, (_, i) => ds(addDays(mondayOf(now), i))).filter((d) => d <= today);
+  return {
+    kinds: KINDS,
+    targets,
+    today: count(today),
+    this_week: count(weekStart),
+    this_month: count(monthStart),
+    gig_days_hit_this_week: gigDays.filter((d) => count(d, d).gig >= perDay).length,
+    gig_days_so_far_this_week: gigDays.length,
+    days_left_in_week_including_today: 7 - ((now.getDay() + 6) % 7),
+    days_left_in_month_including_today: daysInMonth - now.getDate() + 1,
+    recent_entries: entries.filter((e) => e.date >= ds(addDays(now, -13))).slice(-30),
+  };
+}
+
+async function logProgress(kind, args) {
+  if (!KINDS[kind]) throw new Error(`unknown kind "${kind}": use ${Object.keys(KINDS).join(', ')}`);
+  let n = 1;
+  if (args.length && /^-?\d+$/.test(args[0])) n = Number(args.shift());
+  const p = readProgress();
+  p.entries = [...(p.entries || []), { date: ds(new Date()), kind, n, note: args.join(' ').trim(), at: new Date().toISOString() }];
+  writeFileSync(PROGRESS_FILE, JSON.stringify(p, null, 2));
+  const pr = progress();
+  console.log(`logged ${n} ${KINDS[kind]}. Today ${pr.today[kind]}, this week ${pr.this_week[kind]}, this month ${pr.this_month[kind]}`);
+}
+
+async function journal() {
+  const note = (await readStdin()).replace(/\s+/g, ' ').trim();
+  if (!note) throw new Error('empty note on stdin');
+  const head = existsSync(JOURNAL_FILE) ? '' : '# Coach journal\n\n';
+  const now = new Date();
+  writeFileSync(JOURNAL_FILE, head + (existsSync(JOURNAL_FILE) ? readFileSync(JOURNAL_FILE, 'utf8') : '') + `- ${ds(now)} ${hhmm(now.getHours() + now.getMinutes() / 60)}: ${note}\n`);
+  console.log('noted');
+}
+const readJournal = () => {
+  try { return readFileSync(JOURNAL_FILE, 'utf8').split('\n').filter((l) => l.startsWith('- ')).slice(-25); } catch { return []; }
+};
+
+// Goal reminders built from the live counts, so each one says something true and current.
+function goalReminders(d) {
+  const p = d.progress;
+  const t = p.targets.week || {};
+  const m = p.targets.month || {};
+  const wl = p.days_left_in_week_including_today;
+  const ml = p.days_left_in_month_including_today;
+  const days = (n) => (n === 1 ? 'today is the last day of the week' : `${n} days left this week`);
+  const lines = [];
+  const gigT = t.gig_per_day || 6;
+  if (p.today.gig < gigT) lines.push(p.today.gig
+    ? `Mate, ${p.today.gig} of ${gigT} gigs sent today. ${gigT - p.today.gig} more and outreach is done for the day.`
+    : `Mate, no gigs logged today yet, and the number is ${gigT}. Pick the best listing and send that one first.`);
+  if (t.networking && p.this_week.networking < t.networking) lines.push(`Mate, networking calls this week: ${p.this_week.networking} of ${t.networking}, and ${days(wl)}. Who can you message right now to book one?`);
+  if (t.client && p.this_week.client < t.client) lines.push(`Mate, clients closed this week: ${p.this_week.client} of ${t.client}. Every gig and every follow up is a shot at one of them. ${wl === 1 ? 'Last day, make it count.' : `${wl} days to go.`}`);
+  if (t.batch && p.this_week.batch < t.batch) lines.push(`Mate, client batches this week: ${p.this_week.batch} of ${t.batch}. Keeping the current client happy is part of ten k a month.`);
+  if (t.trial && p.this_week.trial < t.trial) lines.push(`Mate, the trial client is still open this week. What's the one thing that moves it to a yes?`);
+  if (m.networking && p.this_month.networking < m.networking) lines.push(`Mate, ${p.this_month.networking} of ${m.networking} networking calls this month, ${ml} days left. That's about ${Math.max(1, Math.ceil((m.networking - p.this_month.networking) / Math.max(1, Math.ceil(ml / 7))))} a week from here.`);
+  lines.push(`Mate, the month's goal is a ten k a month base, and ${ml === 1 ? "it's the last day" : `${ml} days are left`}. Clients come from gigs sent and calls booked. Which one are you doing next?`);
+  if (d.planner_today.tasks.some((x) => !x.done)) lines.push('Mate, from today\'s list: {task}. Does it move one of the week\'s goals? Then that\'s the next block.');
+  return lines;
+}
+
+// ---- the agreed daily plan (4 / 3 / 3, gym in the morning; set 2026-12-11) ----------
+// Checkpoints: cumulative hours that should be done by a given time. Block 1 (4h by
+// 1pm) is the "day won" line; 10h by 9pm is the target, not the pass mark.
 const CHECKPOINTS = [
-  { block: 1, by: 11, byLabel: 'eleven', cumulative: 3.5 },
-  { block: 2, by: 16.5, byLabel: 'four thirty', cumulative: 7 },
-  { block: 3, by: 22, byLabel: 'ten', cumulative: 10 },
+  { block: 1, from: 8.5, by: 13, start: 0, cumulative: 4 },
+  { block: 2, from: 14, by: 17, start: 4, cumulative: 7 },
+  { block: 3, from: 18, by: 21, start: 7, cumulative: 10 },
 ];
 const DAY_PLAN = [
-  { from: 6.5, to: 8.25, what: 'work (block 1)' },
-  { from: 8.25, to: 8.75, what: 'breakfast', quiet: true },
-  { from: 8.75, to: 10.5, what: 'work (block 1) — 3.5h done by 10:30, buffer to 11' },
-  { from: 10.5, to: 11, what: 'block 1 buffer' },
-  { from: 11, to: 12, what: 'gym', quiet: true },
-  { from: 12, to: 13, what: 'lunch break', quiet: true },
-  { from: 13, to: 16.5, what: 'work (block 2), short break inside — 7h done by 4:30' },
-  { from: 16.5, to: 18, what: 'rest break', quiet: true },
-  { from: 18, to: 19.5, what: 'work (block 3)' },
-  { from: 19.5, to: 20.5, what: 'dinner break', quiet: true },
-  { from: 20.5, to: 22, what: 'work (block 3) — 10h done by 10pm' },
-  { from: 22, to: 23.5, what: 'buffer: catch up if behind, otherwise free' },
+  { from: 6.5, to: 8, what: 'gym', quiet: true },
+  { from: 8, to: 8.5, what: 'getting ready for block 1', quiet: true },
+  { from: 8.5, to: 13, what: 'work (block 1): 4h by 1pm, one 30 min break inside' },
+  { from: 13, to: 14, what: 'lunch break', quiet: true },
+  { from: 14, to: 17, what: 'work (block 2): 3h, 7h total by 5pm' },
+  { from: 17, to: 18, what: 'break', quiet: true },
+  { from: 18, to: 21, what: 'work (block 3): 3h, 10h total by 9pm' },
+  { from: 21, to: 23.5, what: 'buffer: catch up if behind, otherwise free' },
 ];
 const fmtH = (h) => { const hh = Math.floor(h), mm = Math.round((h - hh) * 60); const ap = hh >= 12 ? 'pm' : 'am'; return `${((hh + 11) % 12) + 1}${mm ? ':' + String(mm).padStart(2, '0') : ''}${ap}`; };
+// Hours that should be done by now if every block runs to plan (straight line inside a block).
+function expectedBy(h) {
+  let e = 0;
+  for (const c of CHECKPOINTS) {
+    if (h < c.from) return e;
+    if (h < c.by) return c.start + (c.cumulative - c.start) * (h - c.from) / (c.by - c.from);
+    e = c.cumulative;
+  }
+  return e;
+}
 function planStatus(hourNow, hoursDone) {
   const slot = DAY_PLAN.find((p) => hourNow >= p.from && hourNow < p.to) || null;
   const next = CHECKPOINTS.find((c) => hourNow < c.by) || null;
   const passed = CHECKPOINTS.filter((c) => hourNow >= c.by);
+  const current = CHECKPOINTS.find((c) => hourNow >= c.from && hourNow < c.by) || null;
+  const expected = r1(expectedBy(hourNow));
   return {
-    plan: '3.5h before 11am, gym 11-12, 3.5h more by 4:30pm (7h), 3h more by 10pm (10h), buffer till 11:30pm',
+    plan: 'gym 6:30-8am, block 1 8:30am-1pm (4h, 30 min break inside), lunch 1-2, block 2 2-5pm (3h, 7h total), break 5-6, block 3 6-9pm (3h, 10h total), buffer till 11:30pm',
     day_plan: DAY_PLAN.map((p) => `${fmtH(p.from)}-${fmtH(p.to)} ${p.what}`),
     now_in_plan: slot ? slot.what : 'outside the plan (before 6:30am or after 11:30pm)',
     is_quiet_window: !!slot?.quiet,
+    current_block: current ? current.block : null,
+    pace: { expected_by_now: expected, done: hoursDone, ahead_by_hours: r1(hoursDone - expected) },
     next_checkpoint: next ? { block: next.block, by: fmtH(next.by), need_total: next.cumulative, still_needed: r1(Math.max(0, next.cumulative - hoursDone)), hours_until_checkpoint: r1(next.by - hourNow) } : null,
     checkpoints_passed: passed.map((c) => ({ block: c.block, by: fmtH(c.by), needed: c.cumulative, hit: hoursDone >= c.cumulative })),
-    day_won_block1_done: hoursDone >= 3.5,
+    day_won_block1_done: hoursDone >= 4,
   };
+}
+
+// Spoken "which block, and am I behind" line, built from the live numbers.
+const spokenHours = (x) => {
+  const m = Math.round(x * 60);
+  if (m < 60) return `${m} minutes`;
+  const h = Math.floor(m / 60), r = m % 60;
+  const hs = `${h} hour${h === 1 ? '' : 's'}`;
+  return r ? `${hs} ${r}` : hs;
+};
+function blockLine(d) {
+  const done = d.today_hours_including_running_timer;
+  const gap = done - d.pace.expected_by_now;
+  const nc = d.next_checkpoint;
+  const pace = gap >= 0.25 ? `You're ${spokenHours(gap)} ahead, keep it going.`
+    : gap > -0.25 ? 'Right on pace.'
+    : `You're ${spokenHours(-gap)} behind pace.`;
+  if (d.current_block && nc) {
+    return `Mate, block ${d.current_block}, ${spokenHours(done)} done today, need ${nc.need_total} by ${speakableTimes(nc.by.replace(/(\d)(am|pm)$/, '$1 $2'))}. ${pace}`;
+  }
+  if (!nc) return done >= d.target_hours_per_day ? null
+    : `Mate, blocks are over, ${spokenHours(done)} today, ${spokenHours(d.target_hours_per_day - done)} short of ten. The buffer runs till half eleven.`;
+  return null;
 }
 
 async function data() {
@@ -403,6 +531,8 @@ async function data() {
     planner_yesterday_unfinished: plannerDay(yesterday).tasks.filter((t) => !t.done).map((t) => t.text),
     planner_done_this_week: planner.filter((d) => d.date >= ds(monday)).flatMap((d) => d.tasks.filter((t) => t.done).map((t) => ({ day: d.day, text: t.text }))),
     goal_focus: readGoals().focus || null,
+    progress: progress(now),
+    journal_recent: readJournal(),
     weekly_goals: (st.goals?.weekly || []).map((g) => ({ text: g.text, done: !!g.done })),
     monthly_goals: (st.goals?.monthly || []).map((g) => ({ text: g.text, done: !!g.done })),
     strategist_notes: (st.notes || []).map((n) => n.text),
@@ -512,8 +642,7 @@ async function nudge() {
   const since = (t) => (t ? (Date.now() - t) / 60000 : Infinity);
   if (since(st.lastCheckinAt) < 10) return console.log('check-in spoke recently');
   const regularDue = since(st.lastRegularAt) >= 14;
-  const goalLines = (readGoals().lines || []).filter((l) => typeof l === 'string' && l.trim());
-  const goalDue = !regularDue && goalLines.length > 0 && since(st.lastGoalAt) >= 28 && since(st.lastSpokeAt) >= 5;
+  const goalDue = !regularDue && since(st.lastGoalAt) >= 28 && since(st.lastSpokeAt) >= 5;
   if (!regularDue && !goalDue) return console.log('not due');
 
   const d = await data();
@@ -537,7 +666,8 @@ async function nudge() {
   if (goalDue) {
     if (d.timer_running) return console.log('working');
     // Carries on across days, so you hear every line before any repeats.
-    const usable = goalLines.filter((l) => task || !l.includes('{task}'));
+    // Live goal progress, rotating so the same goal never comes twice in a row.
+    const usable = goalReminders(d).filter((l) => task || !l.includes('{task}'));
     const i = st.goalIdx || 0;
     speak(fill(usable[i % usable.length]), { lastGoalAt: Date.now(), goalIdx: i + 1 });
     return;
@@ -548,15 +678,18 @@ async function nudge() {
   let line;
   if (d.timer_running) {
     // While working: stay quiet, except a short progress line about once an hour.
+    // That line says which block you're in and whether you're ahead or behind.
     if (now.getMinutes() >= 15) return console.log('working');
-    line = FALLBACK_RUNNING[idx % FALLBACK_RUNNING.length];
+    line = blockLine(d) || FALLBACK_RUNNING[idx % FALLBACK_RUNNING.length];
   } else {
     const ai = d.todays_nudge_lines.filter((l) => typeof l === 'string' && l.trim());
     const pool = ai.length ? ai : FALLBACK_IDLE;
-    // Every second reminder comes straight from the live to-do list.
-    const turn = Math.floor(idx / 2);
+    // Rotation: block + pace, then the live to-do list, then a written line.
+    const turn = Math.floor(idx / 3);
     line = pool[turn % pool.length];
-    if (idx % 2 === 0 && d.planner_loaded) {
+    const bl = blockLine(d);
+    if (idx % 3 === 0 && bl) line = bl;
+    else if (idx % 3 === 1 && d.planner_loaded) {
       if (h >= 21 && !d.planner_tomorrow.tasks.length && turn % 2 === 0) line = PLAN_TOMORROW_LINE;
       else if (open.length) line = TASK_LINES[turn % TASK_LINES.length];
       else line = d.planner_today.tasks.length ? ALL_DONE_LINE : NO_LIST_LINE;
@@ -590,8 +723,11 @@ try {
   else if (cmd === 'check' || cmd === 'uncheck' || cmd === 'remove') await changeTask(cmd, resolveDay(arg), more.join(' '));
   else if (cmd === 'start') await startTimer(arg);
   else if (cmd === 'stop' || cmd === 'discard') await stopTimer(cmd === 'stop');
+  else if (cmd === 'log') await logProgress(arg, more);
+  else if (cmd === 'progress') console.log(JSON.stringify(progress(), null, 2));
+  else if (cmd === 'journal') await journal();
   else if (cmd === 'pause') { const st = readState(); st.pausedUntil = Date.now() + Number(arg || 60) * 60000; writeState(st); console.log(`paused ${arg || 60} min`); }
-  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|remove <day> <task> | start [basket] | stop | discard | pause <mins>'); process.exit(2); }
+  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|remove <day> <task> | start [basket] | stop | discard | log <kind> [n] [note] | progress | journal | pause <mins>'); process.exit(2); }
 } catch (e) {
   console.error(String(e?.message || e));
   process.exit(1);

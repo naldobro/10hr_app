@@ -13,6 +13,7 @@ import {
   ChevronRight,
   Trash2,
   Pencil,
+  Zap,
 } from 'lucide-react';
 import type { StrategistState, StrategistStage, StrategistGoal, StrategistNote, VisionDoc } from '../types';
 import { db } from '../lib/database';
@@ -401,8 +402,11 @@ export default function CreativeStrategistTab() {
     >
       <style>{DOC_BODY_CSS}</style>
 
+      {/* ---------------- standing mantra — the first thing read on every visit ---------------- */}
+      <Mantra />
+
       {/* ---------------- the 2×2 map — fills the screen below the nav ---------------- */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 lg:grid-rows-2 gap-4 mt-3 lg:h-[calc(100dvh-var(--nav-h,100px)-1.5rem)]">
+      <div className="grid grid-cols-1 lg:grid-cols-2 lg:grid-rows-2 gap-4 mt-3 lg:h-[calc(100dvh-var(--nav-h,100px)-1.5rem-3.75rem)]">
         <Box k="stages" n="01" title="Stages" icon={<Target className="w-4 h-4" />} onExpand={() => setExpanded('stages')}>
           <StagesView strat={strat} activeIdx={activeIdx} onEdit={editStage} compact />
         </Box>
@@ -546,6 +550,31 @@ function Overlay({
           <div className="flex-1 min-h-0 overflow-hidden">{children}</div>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Mantra — a slim, always-visible strip above the map. Fixed height (h-12)
+// so the 2×2 grid below can subtract it and still fill the screen.
+function Mantra() {
+  return (
+    <div className="mt-3 h-auto lg:h-12 paper-card paper-border dyn-glow rounded-2xl px-4 sm:px-5 py-2.5 lg:py-0 flex items-center gap-3 overflow-hidden">
+      <span
+        className="grid place-items-center w-7 h-7 rounded-lg flex-none"
+        style={{ background: 'rgb(var(--glow-rgb, 255 255 255) / 0.12)', color: 'rgb(var(--glow-rgb, 255 255 255))' }}
+      >
+        <Zap className="w-4 h-4" fill="currentColor" />
+      </span>
+      <p className="min-w-0 flex flex-col lg:flex-row lg:items-baseline lg:gap-3 leading-snug">
+        <span className="text-[15px] sm:text-[16px] font-extrabold ink-text tracking-tight whitespace-nowrap">
+          <span className="font-black tabular-nums mr-1.5" style={{ color: 'rgb(var(--glow-rgb, 255 255 255))' }}>100%</span>
+          implementation and work. Nothing else.
+        </span>
+        <span className="text-[13px] ink-text-muted lg:truncate">
+          You already know the path, most get stuck finding it. Work as hard as you can and move fast, before someone takes your place.
+        </span>
+      </p>
     </div>
   );
 }
