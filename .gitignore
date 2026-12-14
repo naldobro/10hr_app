@@ -25,5 +25,5 @@ dist-ssr
 # Personal coach instructions (goals, clients, routine) — keep local, repo is public
 scripts/coach-prompt.md
 scripts/coach-goals.json
-scripts/coach-progress.json
+scripts/coach-progress*.json
 scripts/coach-journal.md

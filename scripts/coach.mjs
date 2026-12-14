@@ -10,13 +10,14 @@
 //                                           you're not working (timer off) and under 10h
 //   node scripts/coach.mjs tasks [day]   -> shows a day's to-do list (day: today | tomorrow | YYYY-MM-DD)
 //   node scripts/coach.mjs add <day>     -> reads a JSON array of tasks on stdin, appends them to that day
-//   node scripts/coach.mjs check|uncheck|remove <day> <exact task text>
+//   node scripts/coach.mjs check|uncheck|skip|unskip|remove <day> <exact task text>  (skip = not doing it today, not counted as missed)
 //   node scripts/coach.mjs start [basket] -> starts the app's timer (work | content | outreach | learning | variable)
 //   node scripts/coach.mjs stop          -> stops the timer and logs the session
 //   node scripts/coach.mjs discard       -> stops the timer without logging anything
-//   node scripts/coach.mjs log <kind> [n] [note] -> records progress toward the goals (scripts/coach-progress.json):
+//   node scripts/coach.mjs log <kind> [n] [note] -> records progress toward the goals (progress_entries table, the Track scoreboard):
 //                                           gig | networking | call | client | batch | trial | test. n can be negative to correct
 //   node scripts/coach.mjs progress      -> this week's and month's counts against the targets
+//   node scripts/coach.mjs targets       -> sets the scoreboard targets (JSON on stdin)
 //   node scripts/coach.mjs journal       -> reads a note on stdin, appends it to scripts/coach-journal.md
 //   node scripts/coach.mjs pause <mins>  -> silence the nudger for a while (prayer, family, meal)
 // Reads VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY from the project's .env.
@@ -52,6 +53,10 @@ const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); r
 const hhmm = (h) => `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.round((h % 1) * 60)).padStart(2, '0')}`;
 const r1 = (n) => Math.round(n * 10) / 10;
 
+// One task item: [1] = the <li> tag's attributes, [2] = its inner HTML. A task is done
+// (data-checked="true"), skipped for the day (data-skipped="true": not done, not missed) or open.
+const TASK_RE = /<li([^>]*class="doc-task"[^>]*)>([\s\S]*?)<\/li>/g;
+const isSkipped = (attrs) => /data-skipped="true"/.test(attrs) && !/data-checked="true"/.test(attrs);
 // Parse the weekly planner page (HTML with <h3 data-day> headings and doc-task items).
 const stripHtml = (h) => h.replace(/<br\s*\/?>/g, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
 function parsePlanner(html) {
@@ -61,8 +66,8 @@ function parsePlanner(html) {
     const m = part.match(/<h3[^>]*data-day="([^"]+)"[^>]*>([\s\S]*?)<\/h3>/);
     if (!m) continue;
     const body = part.slice(m.index + m[0].length);
-    const tasks = [...body.matchAll(/<li[^>]*class="doc-task"[^>]*data-checked="(true|false)"[^>]*>([\s\S]*?)<\/li>/g)]
-      .map((t) => ({ text: stripHtml(t[2]), done: t[1] === 'true' }))
+    const tasks = [...body.matchAll(TASK_RE)]
+      .map((t) => ({ text: stripHtml(t[2]), done: /data-checked="true"/.test(t[1]), ...(isSkipped(t[1]) ? { skipped: true } : {}) }))
       .filter((t) => t.text);
     const notes = stripHtml(body.replace(/<ul class="doc-tasks">[\s\S]*?<\/ul>/g, ''));
     days.push({ date: m[1], day: stripHtml(m[2]), tasks, ...(notes ? { notes: notes.slice(0, 600) } : {}) });
@@ -148,7 +153,7 @@ async function editDay(dayISO, edit, { create = false } = {}) {
   throw new Error('the planner kept changing while saving, try again');
 }
 
-const TASK_RE = /<li[^>]*class="doc-task"[^>]*data-checked="(true|false)"[^>]*>([\s\S]*?)<\/li>/g;
+
 
 async function showTasks(dayISO) {
   const st = (await rest(`vision_settings?select=strategist&user_id=eq.${USER}`))?.[0]?.strategist;
@@ -183,11 +188,13 @@ async function addTasks(dayISO) {
 async function changeTask(action, dayISO, text) {
   if (!text) throw new Error('give the exact task text');
   let hit = false;
-  await editDay(dayISO, (body) => body.replace(TASK_RE, (li, checked, inner) => {
+  await editDay(dayISO, (body) => body.replace(TASK_RE, (li, attrs, inner) => {
     if (hit || normTask(stripHtml(inner)) !== normTask(text)) return li;
     hit = true;
     if (action === 'remove') return '';
-    return li.replace(`data-checked="${checked}"`, `data-checked="${action === 'check'}"`);
+    const base = attrs.replace(/\s*data-checked="[^"]*"/g, '').replace(/\s*data-skipped="[^"]*"/g, '');
+    const state = action === 'check' ? ' data-checked="true"' : action === 'skip' ? ' data-checked="false" data-skipped="true"' : ' data-checked="false"';
+    return `<li${base}${state}>${inner}</li>`;
   }).replace(/<ul class="doc-tasks">\s*<\/ul>/g, '<p><br></p>'));
   if (!hit) throw new Error(`no task "${text}" on ${dayISO}`);
   await showTasks(dayISO);
@@ -274,9 +281,9 @@ async function stopTimer(log) {
 }
 
 // ---- goal progress -----------------------------------------------------------
-// The user tells Claude what they did ("sent 3 gigs", "had a networking call"); Claude logs it
-// here. Local and gitignored: personal, and the repo is public.
-const PROGRESS_FILE = join(root, 'scripts', 'coach-progress.json');
+// The user tells Claude what they did ("sent 3 gigs", "had a networking call"); Claude logs it.
+// Entries live in the progress_entries table (append-only), so the Track tab's scoreboard and its
+// +1 buttons read and write the same numbers. Targets live in vision_settings.progress_targets.
 const JOURNAL_FILE = join(root, 'scripts', 'coach-journal.md');
 const KINDS = {
   gig: 'gigs sent (outreach)',
@@ -287,19 +294,22 @@ const KINDS = {
   trial: 'trial client started or closed',
   test: 'test projects delivered',
 };
-const readProgress = () => { try { return JSON.parse(readFileSync(PROGRESS_FILE, 'utf8')); } catch { return { entries: [] }; } };
 
-function progress(now = new Date()) {
+async function progress(now = new Date()) {
   const today = ds(now);
   const weekStart = ds(mondayOf(now));
   const monthStart = today.slice(0, 8) + '01';
-  const entries = readProgress().entries || [];
+  const since = [monthStart, weekStart, ds(addDays(now, -13))].sort()[0];
+  const [entries, settings] = await Promise.all([
+    rest(`progress_entries?select=date,kind,n,note,created_at&user_id=eq.${USER}&date=gte.${since}&order=created_at.asc`),
+    rest(`vision_settings?select=progress_targets&user_id=eq.${USER}`),
+  ]);
   const count = (from, to = today) => {
     const out = Object.fromEntries(Object.keys(KINDS).map((k) => [k, 0]));
     for (const e of entries) if (e.date >= from && e.date <= to && out[e.kind] !== undefined) out[e.kind] += Number(e.n) || 0;
     return out;
   };
-  const targets = readGoals().targets || {};
+  const targets = settings?.[0]?.progress_targets || {};
   const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   // Gigs are a daily number, so the week counts days that reached it.
   const perDay = targets.week?.gig_per_day || 6;
@@ -322,11 +332,25 @@ async function logProgress(kind, args) {
   if (!KINDS[kind]) throw new Error(`unknown kind "${kind}": use ${Object.keys(KINDS).join(', ')}`);
   let n = 1;
   if (args.length && /^-?\d+$/.test(args[0])) n = Number(args.shift());
-  const p = readProgress();
-  p.entries = [...(p.entries || []), { date: ds(new Date()), kind, n, note: args.join(' ').trim(), at: new Date().toISOString() }];
-  writeFileSync(PROGRESS_FILE, JSON.stringify(p, null, 2));
-  const pr = progress();
+  await rest('progress_entries', {
+    method: 'POST',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({ user_id: USER, date: ds(new Date()), kind, n, note: args.join(' ').trim() }),
+  });
+  const pr = await progress();
   console.log(`logged ${n} ${KINDS[kind]}. Today ${pr.today[kind]}, this week ${pr.this_week[kind]}, this month ${pr.this_month[kind]}`);
+}
+
+// Set the scoreboard targets: JSON on stdin, e.g. {"week":{"gig_per_day":6,"networking":8,"client":2},"month":{"networking":12}}
+async function setTargets() {
+  const t = JSON.parse(await readStdin());
+  if (!t || typeof t !== 'object' || Array.isArray(t)) throw new Error('expected a JSON object');
+  await rest(`vision_settings?user_id=eq.${USER}`, {
+    method: 'PATCH',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({ progress_targets: t, updated_at: new Date().toISOString() }),
+  });
+  console.log(JSON.stringify(t));
 }
 
 async function journal() {
@@ -360,7 +384,7 @@ function goalReminders(d) {
   if (t.trial && p.this_week.trial < t.trial) lines.push(`Mate, the trial client is still open this week. What's the one thing that moves it to a yes?`);
   if (m.networking && p.this_month.networking < m.networking) lines.push(`Mate, ${p.this_month.networking} of ${m.networking} networking calls this month, ${ml} days left. That's about ${Math.max(1, Math.ceil((m.networking - p.this_month.networking) / Math.max(1, Math.ceil(ml / 7))))} a week from here.`);
   lines.push(`Mate, the month's goal is a ten k a month base, and ${ml === 1 ? "it's the last day" : `${ml} days are left`}. Clients come from gigs sent and calls booked. Which one are you doing next?`);
-  if (d.planner_today.tasks.some((x) => !x.done)) lines.push('Mate, from today\'s list: {task}. Does it move one of the week\'s goals? Then that\'s the next block.');
+  if (d.planner_today.tasks.some((x) => !x.done && !x.skipped)) lines.push('Mate, from today\'s list: {task}. Does it move one of the week\'s goals? Then that\'s the next block.');
   return lines;
 }
 
@@ -528,13 +552,14 @@ async function data() {
     planner_loaded: plannerLoaded,
     planner_today: plannerDay(today),
     planner_tomorrow: plannerDay(tomorrow),
-    planner_yesterday_unfinished: plannerDay(yesterday).tasks.filter((t) => !t.done).map((t) => t.text),
+    planner_yesterday_unfinished: plannerDay(yesterday).tasks.filter((t) => !t.done && !t.skipped).map((t) => t.text),
     planner_done_this_week: planner.filter((d) => d.date >= ds(monday)).flatMap((d) => d.tasks.filter((t) => t.done).map((t) => ({ day: d.day, text: t.text }))),
     goal_focus: readGoals().focus || null,
-    progress: progress(now),
+    progress: await progress(now),
     journal_recent: readJournal(),
-    weekly_goals: (st.goals?.weekly || []).map((g) => ({ text: g.text, done: !!g.done })),
-    monthly_goals: (st.goals?.monthly || []).map((g) => ({ text: g.text, done: !!g.done })),
+    // tier: 'top' = the week's #1 priority, 'side' = optional side task, 'main' = a regular goal.
+    weekly_goals: (st.goals?.weekly || []).map((g) => ({ text: g.text, done: !!g.done, tier: g.tier || 'main' })),
+    monthly_goals: (st.goals?.monthly || []).map((g) => ({ text: g.text, done: !!g.done, tier: g.tier || 'main' })),
     strategist_notes: (st.notes || []).map((n) => n.text),
     focus_pillars: s.focus_pillars || [],
     daily_plan_note: s.track_focus_note || '',
@@ -650,7 +675,7 @@ async function nudge() {
   if (hours >= d.target_hours_per_day) return console.log('target hit');
   // Gym, meals, prayer and family time are protected: never talk over them.
   if (d.is_quiet_window) return console.log(`quiet: ${d.now_in_plan}`);
-  const open = d.planner_today.tasks.filter((t) => !t.done);
+  const open = d.planner_today.tasks.filter((t) => !t.done && !t.skipped);
   // Move through the open tasks, so one that never gets ticked off doesn't block the rest.
   const taskTurn = st.idxKey === `${d.today}:idle` ? Math.floor((st.idx || 0) / 2) : 0;
   const task = (open[taskTurn % (open.length || 1)]?.text || '').replace(/[.!?\s]+$/, '');
@@ -720,14 +745,15 @@ try {
   else if (cmd === 'nudge') await nudge();
   else if (cmd === 'tasks') await showTasks(resolveDay(arg));
   else if (cmd === 'add') await addTasks(resolveDay(arg));
-  else if (cmd === 'check' || cmd === 'uncheck' || cmd === 'remove') await changeTask(cmd, resolveDay(arg), more.join(' '));
+  else if (['check', 'uncheck', 'skip', 'unskip', 'remove'].includes(cmd)) await changeTask(cmd === 'unskip' ? 'uncheck' : cmd, resolveDay(arg), more.join(' '));
   else if (cmd === 'start') await startTimer(arg);
   else if (cmd === 'stop' || cmd === 'discard') await stopTimer(cmd === 'stop');
   else if (cmd === 'log') await logProgress(arg, more);
-  else if (cmd === 'progress') console.log(JSON.stringify(progress(), null, 2));
+  else if (cmd === 'progress') console.log(JSON.stringify(await progress(), null, 2));
+  else if (cmd === 'targets') await setTargets();
   else if (cmd === 'journal') await journal();
   else if (cmd === 'pause') { const st = readState(); st.pausedUntil = Date.now() + Number(arg || 60) * 60000; writeState(st); console.log(`paused ${arg || 60} min`); }
-  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|remove <day> <task> | start [basket] | stop | discard | log <kind> [n] [note] | progress | journal | pause <mins>'); process.exit(2); }
+  else { console.error('usage: coach.mjs data | post <slot> | nudges | speak | nudge | tasks [day] | add <day> | check|uncheck|skip|unskip|remove <day> <task> | start [basket] | stop | discard | log <kind> [n] [note] | progress | targets (JSON on stdin) | journal | pause <mins>'); process.exit(2); }
 } catch (e) {
   console.error(String(e?.message || e));
   process.exit(1);

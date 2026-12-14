@@ -10,6 +10,8 @@ import DaySummary from './DaySummary';
 import TimelineGraph from './TimelineGraph';
 import TodayFocus from './TodayFocus';
 import CoachCard from './CoachCard';
+import Scoreboard from './Scoreboard';
+import TodayTasks from './TodayTasks';
 import ControlsPanel from './ControlsPanel';
 import { TIMER_EVENT } from '../lib/liveTimer';
 import MilestoneQuote from './MilestoneQuote';
@@ -659,6 +661,11 @@ export default function TrackTab({ currentMonth }: TrackTabProps) {
             `}</style>
           </div>
         )}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 items-stretch">
+        <TodayTasks />
+        <Scoreboard />
       </div>
 
       <CoachCard />

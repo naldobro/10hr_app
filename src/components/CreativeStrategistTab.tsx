@@ -14,6 +14,8 @@ import {
   Trash2,
   Pencil,
   Zap,
+  Star,
+  Coffee,
 } from 'lucide-react';
 import type { StrategistState, StrategistStage, StrategistGoal, StrategistNote, VisionDoc } from '../types';
 import { db } from '../lib/database';
@@ -1017,41 +1019,70 @@ function GoalsView({ goals, onChange }: { goals: StrategistState['goals']; onCha
 
 function GoalList({ title, items, onChange }: { title: string; items: StrategistGoal[]; onChange: (items: StrategistGoal[]) => void }) {
   const [draft, setDraft] = useState('');
-  const accent = ACCENT.goals;
   const add = () => {
     const text = draft.trim();
     if (!text) return;
     onChange([...items, { id: uid(), text, done: false }]);
     setDraft('');
   };
+  const patch = (id: string, p: Partial<StrategistGoal>) => onChange(items.map((x) => (x.id === id ? { ...x, ...p } : x)));
+  // Only one #1 priority per list: pinning a goal moves any other top goal back to main.
+  const setTier = (id: string, tier: StrategistGoal['tier']) =>
+    onChange(
+      items.map((x) => {
+        if (x.id === id) {
+          const next = { ...x };
+          if (tier) next.tier = tier;
+          else delete next.tier;
+          return next;
+        }
+        if (tier === 'top' && x.tier === 'top') {
+          const next = { ...x };
+          delete next.tier;
+          return next;
+        }
+        return x;
+      })
+    );
+
+  const top = items.filter((g) => g.tier === 'top');
+  const main = items.filter((g) => !g.tier);
+  const side = items.filter((g) => g.tier === 'side');
+
+  const row = (it: StrategistGoal) => (
+    <GoalRow
+      key={it.id}
+      it={it}
+      onToggle={() => patch(it.id, { done: !it.done })}
+      onText={(text) => patch(it.id, { text })}
+      onTier={(tier) => setTier(it.id, tier)}
+      onRemove={() => onChange(items.filter((x) => x.id !== it.id))}
+    />
+  );
+
   return (
     <div className="min-w-0">
       <h3 className="text-[11px] font-bold tracking-widest uppercase ink-text-muted mb-2.5">{title}</h3>
-      <div className="space-y-1.5">
-        {items.map((it) => (
-          <div key={it.id} className="group flex items-center gap-2.5 rounded-lg px-1 py-1">
-            <button
-              onClick={() => onChange(items.map((x) => (x.id === it.id ? { ...x, done: !x.done } : x)))}
-              className="w-[18px] h-[18px] rounded-md flex-none grid place-items-center transition"
-              style={{ background: it.done ? accent : 'transparent', border: `1.5px solid ${it.done ? accent : 'rgba(120,113,108,0.5)'}` }}
-            >
-              {it.done && <Check className="w-3 h-3 text-black" strokeWidth={3} />}
-            </button>
-            <input
-              value={it.text}
-              onChange={(e) => onChange(items.map((x) => (x.id === it.id ? { ...x, text: e.target.value } : x)))}
-              className={`flex-1 min-w-0 bg-transparent outline-none text-[14px] ${it.done ? 'line-through ink-text-muted' : 'ink-text'}`}
-            />
-            <button
-              onClick={() => onChange(items.filter((x) => x.id !== it.id))}
-              className="opacity-0 group-hover:opacity-100 p-1 rounded ink-text-muted hover:text-red-500 transition flex-none"
-              title="Remove"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+      {top.length > 0 && (
+        <div
+          className="mb-2 rounded-xl px-1.5 py-1 border"
+          style={{ borderColor: `${ACCENT.goals}66`, background: `${ACCENT.goals}12`, boxShadow: `0 0 16px ${ACCENT.goals}22` }}
+        >
+          <div className="flex items-center gap-1 px-1 pt-0.5 text-[10px] font-black uppercase tracking-widest" style={{ color: ACCENT.goals }}>
+            <Star className="w-3 h-3" fill="currentColor" /> Top priority
           </div>
-        ))}
-      </div>
+          {top.map(row)}
+        </div>
+      )}
+      <div className="space-y-0.5">{main.map(row)}</div>
+      {side.length > 0 && (
+        <div className="mt-2.5 pt-2 border-t border-dashed border-black/10 dark:border-white/15">
+          <div className="flex items-center gap-1 px-1 mb-0.5 text-[10px] font-bold uppercase tracking-widest ink-text-muted">
+            <Coffee className="w-3 h-3" /> Side tasks · optional
+          </div>
+          <div className="space-y-0.5 opacity-75">{side.map(row)}</div>
+        </div>
+      )}
       <div className="mt-2 flex items-center gap-2">
         <Plus className="w-4 h-4 ink-text-muted flex-none" />
         <input
@@ -1063,6 +1094,57 @@ function GoalList({ title, items, onChange }: { title: string; items: Strategist
           placeholder="Add a goal…"
           className="flex-1 min-w-0 bg-transparent outline-none text-[14px] ink-text placeholder:ink-text-muted/60"
         />
+      </div>
+    </div>
+  );
+}
+
+function GoalRow({
+  it,
+  onToggle,
+  onText,
+  onTier,
+  onRemove,
+}: {
+  it: StrategistGoal;
+  onToggle: () => void;
+  onText: (text: string) => void;
+  onTier: (tier: StrategistGoal['tier']) => void;
+  onRemove: () => void;
+}) {
+  const accent = ACCENT.goals;
+  return (
+    <div className="group flex items-center gap-2.5 rounded-lg px-1 py-1">
+      <button
+        onClick={onToggle}
+        className="w-[18px] h-[18px] rounded-md flex-none grid place-items-center transition"
+        style={{ background: it.done ? accent : 'transparent', border: `1.5px solid ${it.done ? accent : 'rgba(120,113,108,0.5)'}` }}
+      >
+        {it.done && <Check className="w-3 h-3 text-black" strokeWidth={3} />}
+      </button>
+      <input
+        value={it.text}
+        onChange={(e) => onText(e.target.value)}
+        className={`flex-1 min-w-0 bg-transparent outline-none text-[14px] ${it.done ? 'line-through ink-text-muted' : it.tier === 'top' ? 'ink-text font-semibold' : 'ink-text'}`}
+      />
+      <div className="hidden group-hover:flex items-center flex-none">
+        <button
+          onClick={() => onTier(it.tier === 'top' ? undefined : 'top')}
+          className="p-1 rounded ink-text-muted hover:text-amber-500 transition"
+          title={it.tier === 'top' ? 'Unpin from top priority' : 'Make this the top priority'}
+        >
+          <Star className="w-3.5 h-3.5" fill={it.tier === 'top' ? 'currentColor' : 'none'} />
+        </button>
+        <button
+          onClick={() => onTier(it.tier === 'side' ? undefined : 'side')}
+          className="p-1 rounded ink-text-muted hover:ink-text transition"
+          title={it.tier === 'side' ? 'Move back to main goals' : 'Move to side tasks (optional)'}
+        >
+          <Coffee className="w-3.5 h-3.5" />
+        </button>
+        <button onClick={onRemove} className="p-1 rounded ink-text-muted hover:text-red-500 transition" title="Remove">
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
       </div>
     </div>
   );

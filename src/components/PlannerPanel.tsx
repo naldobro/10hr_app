@@ -241,6 +241,9 @@ export const DOC_BODY_CSS = `
         .doc-body ul.doc-tasks li.doc-task[data-checked="true"]::before { background: #059669; border-color: #059669; }
         .doc-body ul.doc-tasks li.doc-task[data-checked="true"]::after { content: ''; position: absolute; left: .35em; top: .28em; width: .28em; height: .55em; border: solid #fff; border-width: 0 .16em .16em 0; transform: rotate(45deg); pointer-events: none; }
         .doc-body ul.doc-tasks li.doc-task[data-checked="true"] { color: #a8a29e; text-decoration: line-through; }
+        .doc-body ul.doc-tasks li.doc-task[data-skipped="true"]:not([data-checked="true"]) { color: #a8a29e; font-style: italic; }
+        .doc-body ul.doc-tasks li.doc-task[data-skipped="true"]:not([data-checked="true"])::before { border-style: dashed; background: transparent; }
+        .doc-body ul.doc-tasks li.doc-task[data-skipped="true"]:not([data-checked="true"])::after { content: ''; position: absolute; left: .3em; top: .66em; width: .45em; height: 0; border-top: .14em solid #a8a29e; pointer-events: none; }
         /* toggle / collapsible block — native <details>, so open/close is reliable
            and the body is never lost (it stays in the DOM + saved HTML when closed) */
         .doc-body details.doc-toggle { margin: .5em 0; border-left: 2px solid rgba(120,120,120,.22); padding-left: .2em; }
@@ -1411,6 +1414,11 @@ export function DocEditor({
     el?.querySelectorAll('ul.doc-tasks > li').forEach((li) => {
       li.classList.add('doc-task');
       if (li.getAttribute('data-checked') == null) li.setAttribute('data-checked', 'false');
+      // Enter on a ticked/skipped item clones its state onto the new empty line: reset it.
+      if (!(li.textContent || '').trim()) {
+        li.setAttribute('data-checked', 'false');
+        li.removeAttribute('data-skipped');
+      }
     });
   };
 
@@ -3260,7 +3268,18 @@ export function DocEditor({
     const li = target.closest?.('li.doc-task') as HTMLElement | null;
     if (!li) return;
     if (e.clientX - li.getBoundingClientRect().left > 26) return;
-    li.dataset.checked = li.dataset.checked === 'true' ? 'false' : 'true';
+    // Option/Alt-click the box: skip for today (not done, not counted as missed).
+    if (e.altKey) {
+      if (li.dataset.skipped === 'true') delete li.dataset.skipped;
+      else {
+        li.dataset.skipped = 'true';
+        li.dataset.checked = 'false';
+      }
+    } else if (li.dataset.skipped === 'true') {
+      delete li.dataset.skipped; // a plain click on a skipped task un-skips it
+    } else {
+      li.dataset.checked = li.dataset.checked === 'true' ? 'false' : 'true';
+    }
     scheduleSave();
   }
 }
@@ -3497,6 +3516,7 @@ function cleanPasteNode(node: Node): Node[] {
   } else if (tag === 'LI') {
     const checked = el.getAttribute('data-checked');
     if (checked != null) keepAttr('data-checked', checked);
+    if (el.getAttribute('data-skipped') === 'true') keepAttr('data-skipped', 'true');
   } else if (tag === 'FONT') {
     const color = el.getAttribute('color');
     if (color) keepAttr('color', color);

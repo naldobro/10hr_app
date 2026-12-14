@@ -10,6 +10,8 @@ import {
   VisionSettings,
   VisionDoc,
   VisionDocSnapshot,
+  ProgressEntry,
+  ProgressTargets,
 } from '../types';
 
 const snapshotRow = (g: VisionGoal) => ({
@@ -558,6 +560,24 @@ export const db = {
       return data;
     },
 
+    // Save only if nobody changed the page since `prevUpdatedAt` (another device, the
+    // coach script, the open planner editor). Returns null on a conflict: refetch, retry.
+    updateIfUnchanged: async (
+      id: string,
+      prevUpdatedAt: string,
+      patch: Partial<Omit<VisionDoc, 'id' | 'user_id' | 'created_at'>>
+    ): Promise<VisionDoc | null> => {
+      const { data, error } = await supabase
+        .from('vision_docs')
+        .update({ ...patch, updated_at: new Date().toISOString() })
+        .eq('id', id)
+        .eq('updated_at', prevUpdatedAt)
+        .select();
+
+      if (error) throw error;
+      return data?.[0] ?? null;
+    },
+
     delete: async (id: string): Promise<void> => {
       const { error } = await supabase.from('vision_docs').delete().eq('id', id);
       if (error) throw error;
@@ -634,6 +654,44 @@ export const db = {
         .upload(path, blob, { contentType, cacheControl: '31536000', upsert: false });
       if (error) throw error;
       return supabase.storage.from('vision-images').getPublicUrl(path).data.publicUrl;
+    },
+  },
+
+  // The weekly scoreboard: gigs sent, networking calls, clients closed… Append-only rows,
+  // shared with scripts/coach.mjs (log / progress), so app and coach read the same numbers.
+  progress: {
+    since: async (fromISO: string): Promise<ProgressEntry[]> => {
+      const { data, error } = await supabase
+        .from('progress_entries')
+        .select('id,date,kind,n,note,created_at')
+        .eq('user_id', SINGLE_USER_ID)
+        .gte('date', fromISO)
+        .order('created_at', { ascending: true });
+
+      if (error) throw error;
+      return data || [];
+    },
+
+    add: async (entry: { date: string; kind: string; n: number; note?: string }): Promise<ProgressEntry> => {
+      const { data, error } = await supabase
+        .from('progress_entries')
+        .insert([{ ...entry, note: entry.note || '', user_id: SINGLE_USER_ID }])
+        .select('id,date,kind,n,note,created_at')
+        .single();
+
+      if (error) throw error;
+      return data;
+    },
+
+    getTargets: async (): Promise<ProgressTargets> => {
+      const { data, error } = await supabase
+        .from('vision_settings')
+        .select('progress_targets')
+        .eq('user_id', SINGLE_USER_ID)
+        .maybeSingle();
+
+      if (error) throw error;
+      return data?.progress_targets || {};
     },
   },
 

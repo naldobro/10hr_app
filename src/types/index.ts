@@ -133,6 +133,8 @@ export interface StrategistGoal {
   id: string;
   text: string;
   done: boolean;
+  /** 'top' = the #1 priority (pinned first), 'side' = optional side task; unset = a main goal. */
+  tier?: 'top' | 'side';
 }
 
 /** A free-floating text box on the Creative Strategist notes canvas. `x`/`y` are
@@ -189,7 +191,24 @@ export interface VisionSettings {
   live_timer?: { start: number; mode: string } | null;
   /** Today's spoken nudge lines, written by the morning check-in. */
   coach_nudges?: { date?: string; lines?: string[] };
+  /** Scoreboard targets (own column so strategist writes never clobber them). */
+  progress_targets?: ProgressTargets;
   updated_at: string;
+}
+
+/** One thing done toward the goals (append-only; n may be negative to correct). */
+export interface ProgressEntry {
+  id: string;
+  date: string; // local YYYY-MM-DD
+  kind: string; // gig | networking | call | client | batch | trial | test
+  n: number;
+  note: string;
+  created_at: string;
+}
+
+export interface ProgressTargets {
+  week?: { gig_per_day?: number; networking?: number; client?: number; [k: string]: number | undefined };
+  month?: { networking?: number; [k: string]: number | undefined };
 }
 
 export interface CoachMessage {
